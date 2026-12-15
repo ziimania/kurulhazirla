@@ -68,7 +68,28 @@ st.markdown("""
         transform: translateY(-1px) !important;
         box-shadow: 0 6px 16px rgba(37, 99, 235, 0.35) !important;
     }
+/* Karar Ekle Butonu (Yeşil) */
+    div[data-testid="stFormSubmitButton"] > button,
+    button[kind="secondaryFormSubmit"] {
+        background: linear-gradient(135deg, #16a34a 0%, #15803d 100%) !important;
+        color: #ffffff !important;
+        border: none !important;
+        border-radius: 8px !important;
+        box-shadow: 0 4px 12px rgba(22, 163, 74, 0.25) !important;
+        transition: all 0.2s ease-in-out !important;
+    }
 
+    div[data-testid="stFormSubmitButton"] > button p,
+    button[kind="secondaryFormSubmit"] p {
+        color: #ffffff !important;
+    }
+
+    div[data-testid="stFormSubmitButton"] > button:hover,
+    button[kind="secondaryFormSubmit"]:hover {
+        background: linear-gradient(135deg, #15803d 0%, #166534 100%) !important;
+        transform: translateY(-1px) !important;
+        box-shadow: 0 6px 16px rgba(22, 163, 74, 0.35) !important;
+    }
     /* Kırmızı Uyarı Alanı Çerçevesi */
     .durum-alert-box {
         border: 2px solid #dc2626;
