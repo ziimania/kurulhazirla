@@ -98,6 +98,12 @@ AYLAR_TR = {
     9: "Eylül", 10: "Ekim", 11: "Kasım", 12: "Aralık"
 }
 
+def tr_lower(text):
+    """Türkçe büyük/küçük harf dönüşümünü (İ->i, I->ı) hatasız yapar."""
+    if not text:
+        return ""
+    return text.replace("İ", "i").replace("I", "ı").lower()
+
 def get_tc_text(tc, parent):
     lines = []
     for p in tc.p_lst:
@@ -183,13 +189,17 @@ def set_tc_multiline_decision(tc, lines, template_p_intro, template_p_bullet):
         tc.append(new_p)
 
 def detect_daire_baskanligi(doc, filename=""):
-    """Belge üst başlığından veya dosya başlığından ilgili Daire Başkanlığı / Birim adını çıkarır."""
+    """Belge üst başlığından, dosya adından veya metin içinden ilgili Daire Başkanlığı / Birim adını çıkarır."""
     ignore_patterns = [
         "mersin büyükşehir kültür",
-        "sgk sicil no",
-        "iş sağlığı ve güvenliği kurulu",
-        "toplantı tutanağı"
+        "sgk sicil",
+        "iş sağlığı ve güvenliği",
+        "toplantı tutanağı",
+        "toplantı no",
+        "toplantı tarihi",
+        "toplantı yeri"
     ]
+    # 1. Belge üst bilgisi (Header) içinde özel daire/birim başlığı ara
     for sec in doc.sections:
         for h_attr in ["header", "first_page_header"]:
             hdr = getattr(sec, h_attr, None)
@@ -197,21 +207,37 @@ def detect_daire_baskanligi(doc, filename=""):
                 for p in hdr.paragraphs:
                     for line in p.text.splitlines():
                         clean_line = line.strip()
-                        low = clean_line.lower()
+                        low = tr_lower(clean_line)
                         if clean_line and not any(pat in low for pat in ignore_patterns):
                             if any(kw in low for kw in ["daire", "müdürlüğü", "başkanlığı", "birimi", "işletmesi", "şube"]):
                                 return clean_line
 
+    # 2. Dosya adından (başlıktan) birim adını ayıkla
     base = re.sub(r'\.docx$', '', filename, flags=re.IGNORECASE)
     base = re.sub(r'\(\d+\)$', '', base).strip()
+    base = re.sub(r'[-_\s]*kopya$', '', base, flags=re.IGNORECASE).strip()
     m = re.split(
-        r'\b(20\d{2}|ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık|isg)\b',
+        r'\b(20\d{2}|ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık|isg|kurul)\b',
         base,
         maxsplit=1,
         flags=re.IGNORECASE
     )
     prefix = m[0].strip(" -_.") if m and m[0].strip(" -_.") else ""
-    return prefix
+    if prefix:
+        return prefix
+
+    # 3. Belge gövdesinde geçen '... Dairesi Başkanlığı' ifadesini ara
+    body_text = "\n".join([t.strip() for t in doc.element.body.itertext() if t.strip()])
+    daire_matches = re.findall(
+        r'([A-ZÇĞİÖŞÜ][A-Za-zçğıöşüÇĞİÖŞÜ\s]{3,60}?Daire(?:si)?\s+Başkanlığı)',
+        body_text
+    )
+    for dm in daire_matches:
+        dm_clean = " ".join(dm.split()).strip()
+        if "ilgili daire" not in tr_lower(dm_clean):
+            return dm_clean
+
+    return ""
 
 def find_header_cells(t0):
     """Tablo 0 içinde 'Toplantı No' ve 'Toplantı Tarihi' etiketlerini bulup değer hücrelerini döndürür."""
@@ -220,7 +246,7 @@ def find_header_cells(t0):
     for tr in t0._tbl.tr_lst:
         tcs = tr.tc_lst
         for idx, tc in enumerate(tcs):
-            txt = get_tc_text(tc, t0).lower()
+            txt = tr_lower(get_tc_text(tc, t0))
             if "toplantı no" in txt and idx + 1 < len(tcs):
                 no_tc = tcs[idx + 1]
             elif "toplantı tarihi" in txt and idx + 1 < len(tcs):
@@ -235,34 +261,40 @@ def parse_kurul_docx(file_bytes, filename=""):
     eski_no = get_tc_text(no_tc, t0).strip() if no_tc is not None else ""
     eski_tarih_str = get_tc_text(tarih_tc, t0).strip() if tarih_tc is not None else ""
 
+    # Tarih metninden GG.AA.YYYY ve varsa saat ekini (ör. '- 09.00') ayıkla
     default_next_date = datetime.date.today()
-    try:
-        parts = eski_tarih_str.split(".")
-        if len(parts) == 3:
-            d, m, y = int(parts[0]), int(parts[1]), int(parts[2])
+    tarih_saat_eki = ""
+    date_match = re.search(r'(\d{1,2})\.(\d{1,2})\.(\d{4})(.*)', eski_tarih_str)
+    if date_match:
+        try:
+            d, m, y = int(date_match.group(1)), int(date_match.group(2)), int(date_match.group(3))
+            tarih_saat_eki = date_match.group(4) or ""
             if m == 12:
                 next_m, next_y = 1, y + 1
             else:
                 next_m, next_y = m + 1, y
             default_next_date = datetime.date(next_y, next_m, min(d, 28))
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    t3 = doc.tables[3]
-    trs = t3._tbl.tr_lst
+    # Kararlar tablosunu (son tablo) bul:
+    # 4 tablolu şablonlarda Karar 1 tables[2]'de, diğer kararlar tables[3]'tedir.
+    # 3 tablolu şablonlarda Karar 1 dahil tüm kararlar tables[2]'dedir.
+    decisions_table = doc.tables[-1]
+    trs = decisions_table._tbl.tr_lst
     num_blocks = len(trs) // 7
     blocks = []
     for b in range(num_blocks):
         base = b * 7
-        sira = get_tc_text(trs[base + 0].tc_lst[0], t3)
-        karar_no = get_tc_text(trs[base + 0].tc_lst[2], t3)
-        konu_raw = get_tc_text(trs[base + 2].tc_lst[1], t3)
+        sira = get_tc_text(trs[base + 0].tc_lst[0], decisions_table)
+        karar_no = get_tc_text(trs[base + 0].tc_lst[2], decisions_table)
+        konu_raw = get_tc_text(trs[base + 2].tc_lst[1], decisions_table)
         konu_clean = re.sub(r'^Gündem\s*\d+\s*[.:]\s*', '', konu_raw, flags=re.IGNORECASE).strip()
-        gerekce = get_tc_text(trs[base + 2].tc_lst[2], t3)
-        karar_text = get_tc_text(trs[base + 4].tc_lst[1], t3)
-        durum = get_tc_text(trs[base + 6].tc_lst[1], t3)
-        termin = get_tc_text(trs[base + 6].tc_lst[2], t3)
-        sorumlu = get_tc_text(trs[base + 6].tc_lst[3], t3)
+        gerekce = get_tc_text(trs[base + 2].tc_lst[2], decisions_table)
+        karar_text = get_tc_text(trs[base + 4].tc_lst[1], decisions_table)
+        durum = get_tc_text(trs[base + 6].tc_lst[1], decisions_table)
+        termin = get_tc_text(trs[base + 6].tc_lst[2], decisions_table)
+        sorumlu = get_tc_text(trs[base + 6].tc_lst[3], decisions_table)
 
         has_bullets = False
         p_lst = trs[base + 4].tc_lst[1].p_lst
@@ -285,15 +317,34 @@ def parse_kurul_docx(file_bytes, filename=""):
             "use_bullets": has_bullets
         })
 
-    # Karar 2 dışındaki, sondaki 2 kapanış maddesine kadar olan tüm kararlar devredenlerdir
-    devredenler = blocks[1:-2] if len(blocks) > 3 else []
-    if not devredenler and len(blocks) >= 1:
-        devredenler = [blocks[0]]
+    # Karar 1 aynı tabloda mı yoksa ayrı tabloda mı tespit et
+    karar1_in_same_table = False
+    if blocks:
+        b0_sira = blocks[0]["sira"].strip()
+        b0_konu = tr_lower(blocks[0]["konu"])
+        if b0_sira == "1" or "açılış ve yoklama" in b0_konu:
+            karar1_in_same_table = True
+
+    # Başlangıç indeksi: Karar 1 aynı tablodaysa Blok 0 (Karar 1) ve Blok 1 (eski Karar 2) atlanır -> indeks 2'den başlar.
+    # Ayrı tablodaysa Blok 0 (eski Karar 2) atlanır -> indeks 1'den başlar.
+    start_idx = 2 if karar1_in_same_table else 1
+
+    # Bitiş indeksi: 'Gündeme alınması talep edilen konuların belirlenmesi' bloğuna kadar olan TÜM kararlar!
+    # Son 2 karar her zaman kapanış (Gündeme alınması talep edilen konular + Dilek ve Temenniler) olarak sabittir.
+    closing_start_idx = max(start_idx, len(blocks) - 2)
+    for idx in range(start_idx, len(blocks)):
+        k_low = tr_lower(blocks[idx]["konu"])
+        if "gündeme alınması talep edilen" in k_low or "dilek ve temenniler" in k_low:
+            closing_start_idx = idx
+            break
+
+    devredenler = blocks[start_idx:closing_start_idx]
 
     return {
         "eski_no": eski_no,
         "eski_tarih_str": eski_tarih_str,
         "default_next_date": default_next_date,
+        "tarih_saat_eki": tarih_saat_eki,
         "devredenler": devredenler,
         "birim_prefix": detect_daire_baskanligi(doc, filename)
     }
@@ -310,61 +361,92 @@ def build_updated_kurul_docx(file_bytes, yeni_donem, yeni_tarih_str, devreden_li
     if tarih_tc is not None:
         set_tc_text_preserve_style(tarih_tc, f" {yeni_tarih_str}", bold=True)
 
-    # 2. TABLO 1: B. GÜNDEM MADDELERİ (Dinamik satır bulma)
+    # 2. TABLO 1: B. GÜNDEM MADDELERİ
+    # Sabit yapı:
+    # - Başlık + 1. Açılış ve Yoklama + 2. Bir önceki kurulda alınan kararların gözden geçirilmesi
+    # - Yeni eklenen gündem maddeleri
+    # - Son 2 sabit kapanış maddesi: 'Gündeme alınması talep edilen konuların belirlenmesi,' ve 'Dilek ve Temenniler'
     t1 = doc.tables[1]
     t1_trs = list(t1._tbl.tr_lst)
 
     idx_gundem2 = None
     for idx, tr in enumerate(t1_trs):
-        row_txt = get_tc_text(tr.tc_lst[-1], t1).lower()
+        row_txt = tr_lower(get_tc_text(tr.tc_lst[-1], t1))
         if "gözden geçirilmesi" in row_txt:
             idx_gundem2 = idx
             break
     if idx_gundem2 is None:
-        idx_gundem2 = min(3, len(t1_trs) - 3)
+        idx_gundem2 = min(2, len(t1_trs) - 2)
 
     agenda_row_template = copy.deepcopy(t1_trs[idx_gundem2])
-    closing_agenda_1 = copy.deepcopy(t1_trs[-2])
-    closing_agenda_2 = copy.deepcopy(t1_trs[-1])
+    dilek_row = copy.deepcopy(t1_trs[-1])
+
+    # Sondan bir önceki satır 'gündeme alınması talep edilen' ise onu koru, değilse şablondan üret
+    prev_last_txt = tr_lower(get_tc_text(t1_trs[-2].tc_lst[-1], t1)) if len(t1_trs) >= 2 else ""
+    if "gündeme alınması talep edilen" in prev_last_txt:
+        talep_row = copy.deepcopy(t1_trs[-2])
+    else:
+        talep_row = copy.deepcopy(agenda_row_template)
+        set_tc_text_preserve_style(talep_row.tc_lst[-1], "Gündeme alınması talep edilen konuların belirlenmesi,", bold=False)
 
     for tr in t1_trs[idx_gundem2 + 1:]:
         t1._tbl.remove(tr)
 
-    # Devreden kararlar B. Gündem tablosunda tekrar listelenmez, sadece yeni eklenen kararlar girer
+    # Yeni eklenen kararların konularını gündem maddeleri tablosuna ekle
     for yk in yeni_kararlar_list:
         new_tr = copy.deepcopy(agenda_row_template)
         set_tc_text_preserve_style(new_tr.tc_lst[-1], yk["konu"].strip(), bold=False)
         t1._tbl.append(new_tr)
 
-    t1._tbl.append(closing_agenda_1)
-    t1._tbl.append(closing_agenda_2)
+    # Son 2 sabit kapanış gündem maddesini ekle
+    t1._tbl.append(talep_row)
+    t1._tbl.append(dilek_row)
 
-    # 3. TABLO 2: Karar 1 (Açılış ve Yoklama)
-    t2 = doc.tables[2]
-    set_tc_text_preserve_style(t2._tbl.tr_lst[0].tc_lst[2], f"{karar_donem_prefix}/001", bold=True)
+    # 3. KARARLAR TABLOSU / TABLOLARI (Hem 3 tablolu hem 4 tablolu şablonlarla uyumlu)
+    decisions_table = doc.tables[-1]
+    t_trs = list(decisions_table._tbl.tr_lst)
 
-    # 4. TABLO 3: Kararlar
-    t3 = doc.tables[3]
-    t3_trs = list(t3._tbl.tr_lst)
+    b0_sira = get_tc_text(t_trs[0].tc_lst[0], decisions_table).strip()
+    b0_konu = tr_lower(get_tc_text(t_trs[2].tc_lst[1], decisions_table))
+    karar1_in_same_table = (b0_sira == "1" or "açılış ve yoklama" in b0_konu)
 
+    if karar1_in_same_table:
+        # Karar 1 aynı tablonun ilk bloğu (0..7)
+        karar1_block_rows = [copy.deepcopy(r) for r in t_trs[0:7]]
+        set_tc_text_preserve_style(karar1_block_rows[0].tc_lst[2], f"{karar_donem_prefix}/001", bold=True)
+        search_start = 14
+    else:
+        # Karar 1 ayrı tabloda (doc.tables[2])
+        karar1_block_rows = []
+        t2_karar1 = doc.tables[2]
+        set_tc_text_preserve_style(t2_karar1._tbl.tr_lst[0].tc_lst[2], f"{karar_donem_prefix}/001", bold=True)
+        search_start = 7
+
+    # Temiz 'Sorumlu Kişi' sütununa sahip bir şablon karar bloğu seç
     template_block_rows = None
-    for b_start in range(7, len(t3_trs) - 14, 7):
-        hdr_txt = get_tc_text(t3_trs[b_start + 5].tc_lst[3], t3)
+    for b_start in range(search_start, len(t_trs) - 14, 7):
+        hdr_txt = get_tc_text(t_trs[b_start + 5].tc_lst[3], decisions_table)
         if "Sorumlu" in hdr_txt:
-            template_block_rows = [copy.deepcopy(r) for r in t3_trs[b_start:b_start + 7]]
+            template_block_rows = [copy.deepcopy(r) for r in t_trs[b_start:b_start + 7]]
             break
     if template_block_rows is None:
-        template_block_rows = [copy.deepcopy(r) for r in t3_trs[7:14]] if len(t3_trs) >= 14 else [copy.deepcopy(r) for r in t3_trs[0:7]]
+        fallback_idx = search_start if len(t_trs) >= search_start + 7 else 0
+        template_block_rows = [copy.deepcopy(r) for r in t_trs[fallback_idx:fallback_idx + 7]]
 
     decision_cell_paras = template_block_rows[4].tc_lst[1].p_lst
     p_intro_template = copy.deepcopy(decision_cell_paras[0])
     p_bullet_template = copy.deepcopy(decision_cell_paras[1]) if len(decision_cell_paras) > 1 else None
 
-    closing_block_1_rows = [copy.deepcopy(r) for r in t3_trs[-14:-7]]
-    closing_block_2_rows = [copy.deepcopy(r) for r in t3_trs[-7:]]
+    # Son 2 blok her zaman kapanış maddeleridir
+    closing_block_1_rows = [copy.deepcopy(r) for r in t_trs[-14:-7]]
+    closing_block_2_rows = [copy.deepcopy(r) for r in t_trs[-7:]]
 
-    for tr in t3_trs:
-        t3._tbl.remove(tr)
+    for tr in t_trs:
+        decisions_table._tbl.remove(tr)
+
+    # Karar 1 aynı tablodaysa en başa geri ekle
+    for r in karar1_block_rows:
+        decisions_table._tbl.append(r)
 
     def append_decision_block(sira_val, karar_no_str, gundem_konu_str, gerekce_str, karar_lines, durum_str, termin_str, sorumlu_str, use_bullets=False):
         rows = [copy.deepcopy(r) for r in template_block_rows]
@@ -382,9 +464,9 @@ def build_updated_kurul_docx(file_bytes, yeni_donem, yeni_tarih_str, devreden_li
         set_tc_text_preserve_style(rows[6].tc_lst[2], termin_str, bold=False)
         set_tc_text_preserve_style(rows[6].tc_lst[3], sorumlu_str, bold=False)
         for r in rows:
-            t3._tbl.append(r)
+            decisions_table._tbl.append(r)
 
-    # GEÇEN AYDAN DEVREDEN KARARLAR: Her biri ayrı 7 satırlık blok, Sıra=2, No=YYYY-AA/002, Konu=Gündem 2. [Konu]
+    # GEÇEN AYDAN DEVREDEN TÜM KARARLAR: Her biri ayrı blok, Sıra=2, No=YYYY-AA/002, Konu=Gündem 2. [Konu]
     for dk in devreden_list:
         konu_clean = re.sub(r'^Gündem\s*\d+\s*[.:]\s*', '', dk["konu"].strip(), flags=re.IGNORECASE)
         gundem_konu_str = f"Gündem 2. {konu_clean}"
@@ -426,7 +508,7 @@ def build_updated_kurul_docx(file_bytes, yeni_donem, yeni_tarih_str, devreden_li
     set_tc_text_preserve_style(closing_block_1_rows[0].tc_lst[2], f"{karar_donem_prefix}/{current_sira:03d}", bold=True)
     set_tc_text_preserve_style(closing_block_1_rows[2].tc_lst[1], f"Gündem {current_sira}. Gündeme alınması talep edilen konuların belirlenmesi,", bold=True)
     for r in closing_block_1_rows:
-        t3._tbl.append(r)
+        decisions_table._tbl.append(r)
     current_sira += 1
 
     # Kapanış 2: Dilek ve Temenniler
@@ -434,7 +516,7 @@ def build_updated_kurul_docx(file_bytes, yeni_donem, yeni_tarih_str, devreden_li
     set_tc_text_preserve_style(closing_block_2_rows[0].tc_lst[2], f"{karar_donem_prefix}/{current_sira:03d}", bold=True)
     set_tc_text_preserve_style(closing_block_2_rows[2].tc_lst[1], f"Gündem {current_sira}. Dilek ve Temenniler", bold=True)
     for r in closing_block_2_rows:
-        t3._tbl.append(r)
+        decisions_table._tbl.append(r)
 
     output = io.BytesIO()
     doc.save(output)
@@ -459,7 +541,7 @@ if uploaded_file is not None:
     st.success(f"✅ Yüklendi: **{uploaded_file.name}** | Önceki Dönem: `{parsed['eski_no']}` ({parsed['eski_tarih_str']})")
 
     st.markdown("##### 📅 Yeni Kurul Tarihi, Dönem ve Daire Başkanlığı")
-    col_d1, col_d2, col_d3, col_d4 = st.columns([1.2, 1.1, 1.1, 1.8])
+    col_d1, col_d2, col_d3, col_d4 = st.columns([1.2, 1.1, 1.2, 1.8])
 
     secilen_tarih = col_d1.date_input(
         "Yeni Kurul Tarihi",
@@ -468,17 +550,18 @@ if uploaded_file is not None:
     )
     otomatik_donem = f"{secilen_tarih.year}-{secilen_tarih.month:02d}"
     yeni_donem = col_d2.text_input("Yeni Toplantı No", value=otomatik_donem)
-    yeni_tarih_str = col_d3.text_input("Belgedeki Tarih", value=secilen_tarih.strftime("%d.%m.%Y"))
+    varsayilan_belge_tarihi = secilen_tarih.strftime("%d.%m.%Y") + parsed.get("tarih_saat_eki", "")
+    yeni_tarih_str = col_d3.text_input("Belgedeki Tarih", value=varsayilan_belge_tarihi)
     daire_adi = col_d4.text_input(
         "İlgili Daire Başkanlığı / Birim Adı",
         value=parsed.get("birim_prefix", ""),
-        placeholder="Örn: Yol Yapım Bakım ve Onarım Dairesi Başkanlığı"
+        placeholder="Örn: Makine İkmal Bakım ve Onarım Dairesi Başkanlığı"
     )
     ay_ismi = AYLAR_TR.get(secilen_tarih.month, "")
     karar_prefix_preview = yeni_donem.replace("/", "-").strip()
 
     # ÖNCEKİ KURULDAN DEVREDENLER
-    st.markdown("##### 📌 Gözden Geçirilecek Kararlar (Geçen Aydan Devreden)")
+    st.markdown(f"##### 📌 Gözden Geçirilecek Kararlar (Geçen Aydan Devreden: {len(st.session_state.devreden_kararlar)} Madde)")
     degismeyen_var = False
     updated_devreden = []
     silinecek_devreden_idx = None
@@ -498,7 +581,8 @@ if uploaded_file is not None:
             # Mevcut durum henüz değiştirilmediyse kırmızı uyarı çerçevesi göster
             orijinal_d = dk.get("orijinal_durum", dk["durum"]).strip()
             mevcut_val_onizleme = st.session_state.get(f"dk_dur_{idx}", dk["durum"]).strip()
-            durum_degismedi = (mevcut_val_onizleme == orijinal_d) or ("bekleniyor" in mevcut_val_onizleme.lower()) or ("beklenmektedir" in mevcut_val_onizleme.lower())
+            low_onizleme = tr_lower(mevcut_val_onizleme)
+            durum_degismedi = (mevcut_val_onizleme == orijinal_d) or ("bekleniyor" in low_onizleme) or ("beklenmektedir" in low_onizleme)
 
             if durum_degismedi:
                 st.markdown("""
@@ -516,7 +600,8 @@ if uploaded_file is not None:
             c1, c2, c3 = st.columns([2, 1.2, 1.8])
             d_durum = c1.text_input("Mevcut Durum", value=dk["durum"], key=f"dk_dur_{idx}")
 
-            if (d_durum.strip() == orijinal_d) or ("bekleniyor" in d_durum.lower()) or ("beklenmektedir" in d_durum.lower()):
+            low_durum = tr_lower(d_durum)
+            if (d_durum.strip() == orijinal_d) or ("bekleniyor" in low_durum) or ("beklenmektedir" in low_durum):
                 degismeyen_var = True
 
             d_termin = c2.text_input("Termin", value=dk["termin"], key=f"dk_ter_{idx}")
